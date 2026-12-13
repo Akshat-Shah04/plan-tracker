@@ -2,7 +2,7 @@
 -- Run this once in Supabase: Dashboard > SQL Editor > New query > paste > Run.
 --
 -- The app encrypts every row on the device before sending it. The server only ever sees:
---   doc_id  a 64-character hash (or the word 'vault' for the one row that holds the salt)
+--   doc_id  a 64-character hash (or the word 'vault' for the one row used to check the passphrase)
 --   data    {iv, ct}: AES-GCM ciphertext
 -- Even someone with full access to this database cannot read the plans or progress.
 

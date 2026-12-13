@@ -214,7 +214,7 @@ async function createAccount(email, pass) {
   if (syncOn()) {
     try { j = await api("/auth/v1/signup?redirect_to=" + encodeURIComponent(location.origin + location.pathname), { method: "POST", body: { email, password: k.auth } }, false); }
     catch (e) {
-      if (/already|registered|exists/i.test(e.message)) throw err("This email already has an account. Tap “I already have an account” and sign in.", "user");
+      if (/already|registered|exists/i.test(e.message)) throw err("This email already has an account. Tap “Already have an account? Sign in”.", "user");
       throw e;
     }
   }
@@ -660,26 +660,26 @@ Rules: "days" keys can be mon, tue, wed, thu, fri, sat, sun, weekday (Mon–Fri)
 My timetable: `;
 
 // ---------- lock screen and auto-lock ----------
-let fails = 0, waitUntil = 0, mode = "signin";
+let fails = 0, waitUntil = 0, mode = syncOn() ? "signin" : "create";
 const IDLE_MS = 10 * 60e3, AWAY_MS = 2 * 60e3;
 let lastAct = Date.now(), hiddenAt = 0;
 
 function showLock(text) {
   vault = readVault();
-  const has = !!vault, create = !has && (mode === "create" || !syncOn());
+  const has = !!vault, create = !has && mode === "create";
   $("who").hidden = !has; $("who").textContent = has ? vault.email : "";
   $("emailWrap").hidden = has;
   $("userHidden").disabled = !has; $("userHidden").value = has ? vault.email : "";
   $("lockMsg").textContent = text || (has ? "Enter your passphrase to unlock."
-    : !syncOn() ? `Choose a passphrase of at least ${MIN_PASS} characters. It encrypts everything on this device. Nobody can recover it if you forget it.`
     : create ? `Create your account. Use the same email and passphrase on your phone and laptop. The passphrase needs at least ${MIN_PASS} characters and nobody, including you, can recover it if you forget it.`
-    : "Sign in with your email and passphrase. Your plans and progress come with you to every device.");
+    : syncOn() ? "Sign in with your email and passphrase. Your plans and progress come with you to every device."
+    : "Signing in on another device works once sync is connected (see README). Until then, your account stays on the device where you created it.");
   $("passL").textContent = create ? "New passphrase" : "Passphrase";
   $("pass").autocomplete = create ? "new-password" : "current-password";
   $("pass2Wrap").hidden = !create;
-  $("lockGo").textContent = has ? "Unlock" : !syncOn() ? "Create and open" : create ? "Create account" : "Sign in";
-  $("modeWrap").hidden = has || !syncOn();
-  $("modeBtn").textContent = create ? "I already have an account" : "New here? Create an account";
+  $("lockGo").textContent = has ? "Unlock" : create ? "Create account" : "Sign in";
+  $("modeWrap").hidden = has;
+  $("modeBtn").textContent = create ? "Already have an account? Sign in" : "New here? Create an account";
   $("wipeWrap").hidden = !has;
   $("lockWipe").textContent = "Remove from this device"; $("lockWipe").disabled = false;
   $("pass").value = ""; $("pass2").value = ""; msg("lockErr", "");
@@ -721,7 +721,8 @@ $("lockForm").addEventListener("submit", async e => {
     } else {
       const email = normEmail($("email").value);
       if (!emailOk(email)) { msg("lockErr", "Enter a valid email address.", "err"); return; }
-      if (mode === "create" || !syncOn()) {
+      if (mode !== "create" && !syncOn()) { msg("lockErr", "Sign-in isn't available yet: sync isn't connected. Use the device where you created your account.", "err"); return; }
+      if (mode === "create") {
         if (p.length < MIN_PASS) { msg("lockErr", `Use at least ${MIN_PASS} characters. A few unrelated words work well.`, "err"); return; }
         if (p !== $("pass2").value) { msg("lockErr", "The two passphrases do not match.", "err"); return; }
         msg("lockErr", "Creating your account…");
