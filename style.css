@@ -90,3 +90,6 @@ nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--bg);bor
 body.veil #app,body.veil .lock{visibility:hidden}
 .lockbox label.show,.cp label.show,label.show{display:flex;gap:8px;align-items:center;margin-top:10px;font-size:14px;color:var(--mut);cursor:pointer}
 label.show input{width:20px;height:20px;margin:0;accent-color:var(--acc)}
+.who{font-weight:700;margin:4px 0 0;word-break:break-all}
+.modewrap{margin-top:14px;text-align:center}
+.linkbtn{background:none;border:0;color:var(--acc);font:inherit;font-size:15px;text-decoration:underline;cursor:pointer;min-height:44px;padding:0 8px}

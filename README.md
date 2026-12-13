@@ -21,23 +21,25 @@ No plans are stored in this repo. You add your plans inside the app, where they 
 
 ### How it works
 
-- On first use, you choose a passphrase of at least 12 characters. A few unrelated words work well.
-- A key is derived from the passphrase using PBKDF2-SHA-256 with 600,000 rounds. Everything the app saves is encrypted with that key, using AES-256-GCM, before it is written anywhere. That covers your plans, ticks, notes, scores and even the sync sign-in token.
-- The key exists only in memory while the app is open. The passphrase itself is never stored or sent anywhere.
-- The app locks itself and clears the screen in three cases:
+- **One login for every device.** You sign in with your email and a passphrase of at least 12 characters. Use the same two on your phone and laptop, and your plans, ticks, notes and scores follow you. A few unrelated words make a good passphrase.
+- **Keys come from the passphrase.** PBKDF2-SHA-256 with 600,000 rounds, salted with your email, turns the passphrase into a master key. HKDF then splits that into three:
+  - an AES-256-GCM key that encrypts everything before it is saved or synced;
+  - an HMAC key that scrambles the name of each synced item;
+  - a separate sign-in secret, which is the only thing the server ever receives.
+- **The server can't read your data.** The sign-in secret can't be turned back into the master key or the data key, and the passphrase itself is never stored or sent anywhere. Each synced row is also tied to its id, so the server can't swap rows around without the app noticing.
+- **Keys live only in memory.** They are kept only while the app is unlocked. The copy on each device is encrypted too, including the sign-in details.
+- **Auto-lock.** The app locks itself and clears the screen in three cases:
   - after 10 minutes without use;
   - 2 minutes after you switch to another app;
   - when you tap **Lock**.
-- The content is also hidden while you are switched away, so the phone's recent-apps preview doesn't show it.
-- Sync stores only ciphertext. Rows are filed under HMAC hashes, so the server can't even see the names of your plans. Each row is tied to its id, so the server can't swap rows around without the app noticing.
-- Sign-in uses PKCE. A sign-in link from your email is useless to anyone who doesn't have the browser that asked for it.
-- Backups are encrypted with your passphrase.
+- **Hidden in recent apps.** The content is hidden while you are switched away, so the phone's recent-apps preview doesn't show it.
+- **Encrypted backups.** Backups are encrypted with your passphrase.
 
 ### If something gets compromised
 
 | What gets compromised | What the attacker gets |
 | --- | --- |
-| **Supabase** (the database is leaked or the provider is hacked) | Encrypted blobs, hashed ids, your email address and timestamps. Your passphrase is needed to read anything. |
+| **Supabase** (the database is leaked or the provider is hacked) | Encrypted blobs, hashed ids, your email address, timestamps and a hash of the sign-in secret. Your passphrase is needed to read anything. |
 | **Vercel or GitHub**, while you are not using the app | Nothing. Neither of them stores any of your data. |
 | **Your phone's storage** (copied, backed up, or another app reads the browser's storage) | Encrypted data only. |
 | **Your phone while the app is unlocked** | Whatever is on screen. The app locks quickly to keep that window short. |
@@ -46,11 +48,15 @@ No plans are stored in this repo. You add your plans inside the app, where they 
 
 - **Malicious code served by your hosting.** If Vercel, or someone who controls your Vercel or GitHub account, serves a modified `app.js`, that code runs as the app. It can capture your passphrase the next time you type it. No web app can fully defend against its own hosting being taken over. Turn on two-factor sign-in for GitHub, Vercel and Supabase, so a stolen password alone can't do this.
 - **A fully compromised phone.** Malware with root access, or an app with accessibility permission, can read the screen and the keyboard. Encryption can't help once the operating system is hostile. Keep the phone updated, install apps only from the store, and don't grant accessibility permission to apps you don't trust.
-- **A weak passphrase.** An attacker who has the encrypted data can try guesses offline. 600,000 rounds make each guess slow, but a short or common passphrase will still fall. If you think your passphrase has leaked, change it in **Plans → Security**. That re-encrypts everything and replaces the synced copy.
+- **A weak passphrase.** An attacker who has the encrypted data can try guesses offline. 600,000 rounds make each guess slow, but a short or common passphrase will still fall. If you think your passphrase has leaked, change it in **Plans → Security**. That re-encrypts everything, replaces the synced copy and signs out your other devices. Each of them asks once for the new passphrase.
+
+### Lost phone
+
+On another device, change your passphrase in **Plans → Security**. The lost phone can no longer sync, and the copy on it stays encrypted.
 
 ### Forgotten passphrase
 
-Nobody can recover it, and that includes you. Use **Wipe this device** and start again. The data on the server stays encrypted and unreadable. You can delete those rows in the Supabase dashboard.
+Nobody can recover it, and that includes you. The synced copy is encrypted with it, so it can't be read either. Use **Remove from this device** and create a new account. You can delete the old rows and user in the Supabase dashboard.
 
 ## Deploy on Vercel
 
@@ -64,15 +70,17 @@ Nobody can recover it, and that includes you. Use **Wipe this device** and start
 
 To run it locally, use `python -m http.server` and open http://localhost:8000.
 
-## Sync between phone and laptop (optional)
+## Sync between phone and laptop
+
+Without sync, everything stays on the device where you made it. To have the same login work everywhere:
 
 1. Create a free project at supabase.com. Turn on two-factor sign-in for your Supabase account.
 2. Open **SQL Editor**, paste in `supabase.sql` and run it.
-3. Under **Authentication → URL Configuration**, set **Site URL** to your Vercel address, for example `https://your-app.vercel.app`. Add the same address under **Redirect URLs**.
+3. Under **Authentication → URL Configuration**, set **Site URL** to your Vercel address, for example `https://your-app.vercel.app`. Confirmation emails link back there.
 4. Under **Project Settings → API**, copy the **Project URL** and the **anon public** key. Newer projects call it the **publishable** key. Paste both into `config.js`, commit and push. Vercel redeploys on its own.
-5. In the app, go to **Plans → Sync**, enter your email and open the link in the same browser on the same device. Do this on each device.
-6. On your second device, the app asks for the passphrase of your synced data. Enter the same passphrase you use on the first device, and from then on both devices use it.
-7. Once your devices are signed in, turn off **Authentication → Sign In / Providers → Allow new users to sign up** in Supabase. This stops strangers from creating accounts in your project.
+5. Open the app and create your account, or unlock if you made your login before sync was on. The app registers it for you. If Supabase asks you to confirm your email, open the link, then tap **Plans → Sync now**.
+6. On your other devices, open the app and tap **Sign in** with the same email and passphrase.
+7. Once you have your account, turn off **Authentication → Sign In / Providers → Allow new users to sign up** in Supabase. This stops strangers from creating accounts in your project.
 
 The anon key is public by design. The rules in `supabase.sql` block anyone who isn't signed in, and they keep each user's rows private. The rows are encrypted anyway.
 

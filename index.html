@@ -19,7 +19,12 @@
     <h1>Plan Tracker</h1>
     <p id="lockMsg" class="hint">Loading…</p>
     <form id="lockForm" autocomplete="on" hidden>
-      <input type="text" name="username" value="plan-tracker" autocomplete="username" hidden>
+      <p id="who" class="who" hidden></p>
+      <input type="text" id="userHidden" autocomplete="username" hidden disabled>
+      <div id="emailWrap">
+        <label for="email">Email</label>
+        <input type="email" id="email" autocomplete="username" inputmode="email" spellcheck="false" autocapitalize="off">
+      </div>
       <label for="pass" id="passL">Passphrase</label>
       <input type="password" id="pass" autocomplete="current-password" required>
       <div id="pass2Wrap" hidden>
@@ -29,9 +34,10 @@
       <div class="row"><button class="btn primary" id="lockGo" type="submit">Unlock</button></div>
       <p class="msg" id="lockErr" role="alert"></p>
     </form>
+    <div id="modeWrap" class="modewrap" hidden><button class="linkbtn" id="modeBtn" type="button"></button></div>
     <div id="wipeWrap" hidden>
-      <p class="hint">Forgot the passphrase? Nobody can recover it. You can wipe this device and start again. Synced data stays encrypted on the server.</p>
-      <button class="btn danger" id="lockWipe" type="button">Wipe this device</button>
+      <p class="hint">Not you, or forgot the passphrase? Nobody can recover a forgotten passphrase. You can remove this device's copy and sign in again, or start a new account.</p>
+      <button class="btn danger" id="lockWipe" type="button">Remove from this device</button>
     </div>
   </div>
 </section>
@@ -90,16 +96,15 @@
     <p class="msg" id="backupMsg"></p>
 
     <h2>Security</h2>
-    <p class="hint">Everything is encrypted on this device with your passphrase. The app locks itself after 10 minutes without use, or 2 minutes after you switch away.</p>
+    <p class="hint">Everything is encrypted with your passphrase before it is saved or synced. The app locks itself after 10 minutes without use, or 2 minutes after you switch away. Lost a phone? Change your passphrase here on another device: the lost phone can no longer sync, and its copy stays encrypted.</p>
     <form id="cpForm" class="cp">
-      <input type="text" name="username" value="plan-tracker" autocomplete="username" hidden>
       <label for="cpOld">Current passphrase</label><input type="password" id="cpOld" autocomplete="current-password">
       <label for="cpNew">New passphrase</label><input type="password" id="cpNew" autocomplete="new-password">
       <label for="cpNew2">New passphrase again</label><input type="password" id="cpNew2" autocomplete="new-password">
       <div class="row"><button class="btn" type="submit">Change passphrase</button></div>
     </form>
     <p class="msg" id="cpMsg"></p>
-    <div class="row"><button class="btn danger" id="wipeBtn" type="button">Wipe this device</button></div>
+    <div class="row"><button class="btn danger" id="wipeBtn" type="button">Remove from this device</button></div>
     <p class="msg" id="wipeMsg"></p>
   </section>
 </main>

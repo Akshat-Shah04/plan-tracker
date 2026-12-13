@@ -1,8 +1,8 @@
 /* Plan Tracker: turns any timetable (plan JSON) into a daily tracker.
-   Everything is encrypted on the device with a key derived from your passphrase
-   (PBKDF2-SHA-256, 600,000 rounds, then AES-256-GCM). The key lives only in memory
-   while the app is unlocked. Optional Supabase sync stores only ciphertext under
-   hashed ids. No third-party scripts are loaded. */
+   You log in with email + passphrase. Everything is encrypted on the device with keys
+   derived from them (PBKDF2-SHA-256, 600,000 rounds, then HKDF and AES-256-GCM). The keys
+   live only in memory while the app is unlocked. Your account on the sync server stores
+   only ciphertext under hashed ids. No third-party scripts are loaded. */
 (() => {
 "use strict";
 
@@ -32,17 +32,36 @@ const msg = (id, text, kind) => { const m = $(id); m.className = "msg" + (kind ?
 const te = new TextEncoder(), td = new TextDecoder();
 const b64 = buf => { const a = new Uint8Array(buf); let s = ""; for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode.apply(null, a.subarray(i, i + 0x8000)); return btoa(s); };
 const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
-const b64url = buf => b64(buf).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const rand = n => crypto.getRandomValues(new Uint8Array(n));
 const ITER = 600000, MAX_ITER = 5000000, MIN_PASS = 12, CHECK = "plan-tracker-vault";
+const normEmail = e => String(e || "").trim().toLowerCase();
+const emailOk = e => e.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
 
-async function deriveKeys(pass, saltB64, iter) {
+/* One email + passphrase does everything. PBKDF2-SHA-256 (600,000 rounds, salted with the email)
+   gives a master key, and HKDF splits it into three: an AES-256-GCM key for your data, an HMAC key
+   that hashes row ids, and a sign-in secret. The server only ever sees the sign-in secret, which
+   cannot be turned back into the master key or the data key. */
+async function deriveAll(email, pass, iter = ITER) {
+  const salt = new Uint8Array(await crypto.subtle.digest("SHA-256", te.encode("plan-tracker/v3|" + normEmail(email))));
+  const base = await crypto.subtle.importKey("raw", te.encode(pass.normalize("NFKC")), "PBKDF2", false, ["deriveBits"]);
+  const master = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: iter }, base, 256));
+  const hk = await crypto.subtle.importKey("raw", master, "HKDF", false, ["deriveBits"]);
+  master.fill(0);
+  const part = async info => new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(32), info: te.encode(info) }, hk, 256));
+  const [e, m, a] = await Promise.all([part("enc"), part("mac"), part("auth")]);
+  const aes = await crypto.subtle.importKey("raw", e, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  const mac = await crypto.subtle.importKey("raw", m, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const auth = b64(a);
+  e.fill(0); m.fill(0); a.fill(0);
+  return { aes, mac, auth };
+}
+// key derivation of the previous version, used once to bring old data on this device across
+async function deriveV2(pass, saltB64, iter) {
   const base = await crypto.subtle.importKey("raw", te.encode(pass.normalize("NFKC")), "PBKDF2", false, ["deriveBits"]);
   const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: unb64(saltB64), iterations: iter }, base, 512));
   const aes = await crypto.subtle.importKey("raw", bits.slice(0, 32), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-  const mac = await crypto.subtle.importKey("raw", bits.slice(32), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   bits.fill(0);
-  return { aes, mac };
+  return { aes };
 }
 async function seal(k, obj, aad) {
   const iv = rand(12);
@@ -58,19 +77,21 @@ async function hid(k, id) {
   return [...new Uint8Array(s)].map(x => x.toString(16).padStart(2, "0")).join("");
 }
 async function checkOk(k, box) { try { return (await unseal(k, box, "check")) === CHECK; } catch { return false; } }
-function kdfOk(kdf) {
-  try { return kdf && Number.isInteger(kdf.iter) && kdf.iter >= ITER && kdf.iter <= MAX_ITER && unb64(kdf.salt).length === 16; } catch { return false; }
-}
-const boxOk = b => b && typeof b.iv === "string" && typeof b.ct === "string";
+const boxOk = b => !!b && typeof b.iv === "string" && typeof b.ct === "string";
+const iterOk = n => Number.isInteger(n) && n >= ITER && n <= MAX_ITER;
+const err = (message, flag) => { const e = new Error(message); if (flag) e[flag] = true; return e; };
 
 // ---------- vault (encrypted local store) ----------
-const VKEY = "tracker.vault.v2";
+const VKEY = "tracker.vault.v3", OLDKEY = "tracker.vault.v2";
 let keys = null;     // CryptoKeys, memory only, cleared on lock
-let vault = null;    // { v, kdf:{salt,iter}, check, blob } as stored
-let state = null;    // decrypted { docs, session, pkce, ui }, memory only
+let vault = null;    // { v, email, iter, check, blob } as stored
+let state = null;    // decrypted { docs, session, auth, pending, needsSignup, ui }, memory only
 
 function readVault() {
-  try { const v = JSON.parse(ls.get(VKEY)); return v && v.v === 2 && kdfOk(v.kdf) && boxOk(v.check) && boxOk(v.blob) ? v : null; } catch { return null; }
+  try { const v = JSON.parse(ls.get(VKEY)); return v && v.v === 3 && emailOk(v.email) && iterOk(v.iter) && boxOk(v.check) && boxOk(v.blob) ? v : null; } catch { return null; }
+}
+function readOld() {
+  try { const v = JSON.parse(ls.get(OLDKEY)); return v && v.v === 2 && v.kdf && iterOk(v.kdf.iter) && boxOk(v.check) && boxOk(v.blob) ? v : null; } catch { return null; }
 }
 let saveChain = Promise.resolve();
 function saveState() {
@@ -82,23 +103,38 @@ function saveState() {
   }).catch(() => status("Could not save on this device."));
   return saveChain;
 }
-async function createVault(pass) {
-  const kdf = { salt: b64(rand(16)), iter: ITER };
-  const k = await deriveKeys(pass, kdf.salt, kdf.iter);
-  vault = { v: 2, kdf, check: await seal(k, CHECK, "check"), blob: null };
+async function newVault(email, k) {
   keys = k;
-  state = { docs: {}, session: null, pkce: null, ui: {} };
-  try { const old = JSON.parse(ls.get("tracker.docs.v1") || "null"); if (old && typeof old === "object") state.docs = old; } catch {}
-  await saveState();
-  ls.del("tracker.docs.v1"); ls.del("tracker.plan");
+  vault = { v: 3, email: normEmail(email), iter: ITER, check: await seal(k, CHECK, "check"), blob: null };
+  state = { docs: {}, session: null, auth: k.auth, pending: false, needsSignup: false, ui: {} };
+}
+async function rekey(k) {
+  await saveChain;
+  keys = k;
+  vault = { v: 3, email: vault.email, iter: ITER, check: await seal(k, CHECK, "check"), blob: null };
+  state.auth = k.auth;
+  return saveState();
 }
 async function unlock(pass) {
-  const k = await deriveKeys(pass, vault.kdf.salt, vault.kdf.iter);
+  const k = await deriveAll(vault.email, pass, vault.iter);
   if (!(await checkOk(k, vault.check))) return false;
   const s = await unseal(k, vault.blob, "blob");
   keys = k;
-  state = { docs: s.docs || {}, session: s.session || null, pkce: s.pkce || null, ui: s.ui || {} };
+  state = { docs: s.docs || {}, session: s.session || null, auth: k.auth, pending: !!s.pending, needsSignup: !!s.needsSignup, ui: s.ui || {} };
   return true;
+}
+// data saved by the earlier version on this device: bring it across if the passphrase opens it
+async function migrateOld(pass) {
+  const old = readOld(); if (!old) return 0;
+  try {
+    const k = await deriveV2(pass, old.kdf.salt, old.kdf.iter);
+    if (!(await checkOk(k, old.check))) return -1;
+    const s = await unseal(k, old.blob, "blob"); let n = 0;
+    for (const [id, v] of Object.entries(s.docs || {})) if (v && typeof v.t === "number" && (!state.docs[id] || state.docs[id].t < v.t)) { state.docs[id] = v; n++; }
+    if (s.ui && s.ui.plan && !state.ui.plan) state.ui.plan = s.ui.plan;
+    ls.del(OLDKEY);
+    return n;
+  } catch { return -1; }
 }
 
 // ---------- docs ----------
@@ -110,64 +146,94 @@ function put(id, data) {
   queuePush(id);
 }
 
-// ---------- sync (Supabase REST, no SDK) ----------
+// ---------- account and sync (Supabase REST, no SDK) ----------
 const cfg = window.TRACKER_CONFIG || {};
 const SB = String(cfg.SUPABASE_URL || "").trim().replace(/\/+$/, "");
 const AK = String(cfg.SUPABASE_ANON_KEY || "").trim();
 const syncOn = () => !!AK && /^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(SB);
 const sess = () => state && state.session;
+const badLogin = e => /invalid login|invalid_credentials|invalid_grant/i.test(e.message);
+const notConfirmed = e => /not confirmed/i.test(e.message);
 
 function jwt(t) {
   try { const p = t.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"); return JSON.parse(td.decode(unb64(p + "=".repeat((4 - p.length % 4) % 4)))); } catch { return {}; }
 }
 async function api(path, opt = {}, auth = true) {
   const h = { apikey: AK, "Content-Type": "application/json", ...(opt.headers || {}) };
-  if (auth) { const tok = await accessToken(); if (!tok) throw new Error("not signed in"); h.Authorization = "Bearer " + tok; }
+  if (auth) { const tok = await accessToken(); if (!tok) throw err("not signed in"); h.Authorization = "Bearer " + tok; }
   const r = await fetch(SB + path, { method: opt.method || "GET", headers: h, body: opt.body === undefined ? undefined : JSON.stringify(opt.body), cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer" });
   const txt = await r.text(); let j = null; try { j = txt ? JSON.parse(txt) : null; } catch {}
-  if (!r.ok) throw new Error((j && (j.error_description || j.msg || j.message || j.error)) || "HTTP " + r.status);
+  if (!r.ok) throw err((j && (j.error_description || j.msg || j.message || j.error)) || "HTTP " + r.status);
   return j;
 }
+const login = (email, secret) => api("/auth/v1/token?grant_type=password", { method: "POST", body: { email, password: secret } }, false);
 function setSession(j) {
   const p = jwt(j.access_token || "");
-  if (!j.access_token || !j.refresh_token || !p.sub) throw new Error("bad sign-in response");
-  state.session = { access_token: j.access_token, refresh_token: j.refresh_token, expires_at: Date.now() + (+j.expires_in || 3600) * 1000, email: (j.user && j.user.email) || p.email || "", uid: p.sub };
+  if (!j.access_token || !j.refresh_token || !p.sub) throw err("bad sign-in response");
+  state.session = { access_token: j.access_token, refresh_token: j.refresh_token, expires_at: Date.now() + (+j.expires_in || 3600) * 1000, uid: p.sub };
+  state.pending = false;
   saveState();
 }
 let refreshing = null;
 async function accessToken() {
-  const s = sess(); if (!s) return null;
-  if (Date.now() < s.expires_at - 60000) return s.access_token;
+  if (!state) return null;
+  const s = sess();
+  if (s && Date.now() < s.expires_at - 60000) return s.access_token;
   if (!refreshing) refreshing = (async () => {
-    try { const j = await api("/auth/v1/token?grant_type=refresh_token", { method: "POST", body: { refresh_token: s.refresh_token } }, false); if (state) setSession(j); }
-    catch (e) { if (state) { state.session = null; saveState(); } status("Signed out of sync: " + e.message); }
-    finally { refreshing = null; }
-  })();
+    if (s) { try { setSession(await api("/auth/v1/token?grant_type=refresh_token", { method: "POST", body: { refresh_token: s.refresh_token } }, false)); return; } catch {} }
+    if (!state) return;
+    state.session = null;
+    if (state.needsSignup) {
+      // the login was made while sync was off: register it with the sync server now
+      try {
+        const j = await api("/auth/v1/signup?redirect_to=" + encodeURIComponent(location.origin + location.pathname), { method: "POST", body: { email: vault.email, password: state.auth } }, false);
+        state.needsSignup = false;
+        if (j && j.access_token) { setSession(j); return; }
+        state.pending = true; saveState();
+        throw err("Account created. Open the confirmation link we emailed you, then tap Sync now.", "user");
+      } catch (e) {
+        if (e.user) throw e;
+        if (/already|registered|exists/i.test(e.message)) state.needsSignup = false; else throw e;
+      }
+    }
+    try { setSession(await login(vault.email, state.auth)); }
+    catch (e) {
+      saveState();
+      if (badLogin(e)) throw err("passphrase changed", "relogin");
+      if (notConfirmed(e)) throw err("Confirm your email first: open the link we sent you, then tap Sync now.", "user");
+      throw e;
+    }
+  })().finally(() => { refreshing = null; });
   await refreshing;
   return sess() ? sess().access_token : null;
 }
 
-async function sendLink(email) {
-  const verifier = b64url(rand(48));
-  const challenge = b64url(await crypto.subtle.digest("SHA-256", te.encode(verifier)));
-  state.pkce = { verifier, t: Date.now() };
-  await saveState();
-  await api("/auth/v1/otp?redirect_to=" + encodeURIComponent(location.origin + location.pathname), { method: "POST", body: { email, create_user: true, code_challenge: challenge, code_challenge_method: "s256" } }, false);
+async function createAccount(email, pass) {
+  const k = await deriveAll(email, pass);
+  let j = null;
+  if (syncOn()) {
+    try { j = await api("/auth/v1/signup?redirect_to=" + encodeURIComponent(location.origin + location.pathname), { method: "POST", body: { email, password: k.auth } }, false); }
+    catch (e) {
+      if (/already|registered|exists/i.test(e.message)) throw err("This email already has an account. Tap “I already have an account” and sign in.", "user");
+      throw e;
+    }
+  }
+  await newVault(email, k);
+  if (j && j.access_token) setSession(j);
+  else if (syncOn()) state.pending = true;
+  else state.needsSignup = true;
 }
-async function finishSignIn(code) {
-  if (!state.pkce || Date.now() - state.pkce.t > 3600e3) { status("This sign-in link was not requested in this browser, or it is older than an hour. Ask for a new link here."); return; }
-  status("Signing in…");
-  try {
-    const j = await api("/auth/v1/token?grant_type=pkce", { method: "POST", body: { auth_code: code, code_verifier: state.pkce.verifier } }, false);
-    state.pkce = null; setSession(j);
-    await syncAll(); status("Signed in. Sync is on.");
-  } catch (e) { state.pkce = null; saveState(); status("Sign-in failed: " + e.message); }
-  refreshPlans(); renderAll();
-}
-async function signOut(everywhere) {
-  const s = sess(); if (!s) return;
-  try { await api("/auth/v1/logout" + (everywhere ? "?scope=global" : ""), { method: "POST" }); } catch {}
-  if (state) { state.session = null; await saveState(); }
+async function signIn(email, pass) {
+  const k = await deriveAll(email, pass);
+  let j;
+  try { j = await login(email, k.auth); }
+  catch (e) {
+    if (badLogin(e)) throw err("Wrong email or passphrase. New here? Tap “New here? Create an account”.", "badlogin");
+    if (notConfirmed(e)) throw err("Confirm your email first: open the link we sent you, then sign in.", "user");
+    throw e;
+  }
+  await newVault(email, k);
+  setSession(j);
 }
 
 async function row(id, v) {
@@ -175,28 +241,34 @@ async function row(id, v) {
   return { user_id: sess().uid, doc_id: h, data: await seal(keys, { id, data: v.data, t: v.t }, h), updated_at: new Date(v.t).toISOString() };
 }
 const upsert = rows => api("/rest/v1/tracker_docs?on_conflict=user_id,doc_id", { method: "POST", headers: { Prefer: "resolution=merge-duplicates,return=minimal" }, body: rows });
+const canSync = () => syncOn() && !!state && !!state.auth;
 
 const dirty = new Set(); let pushT = null;
-function queuePush(id) { if (!syncOn() || !sess()) return; dirty.add(id); clearTimeout(pushT); pushT = setTimeout(pushDirty, 800); }
+function queuePush(id) { if (!canSync() || state.pending) return; dirty.add(id); clearTimeout(pushT); pushT = setTimeout(pushDirty, 800); }
 async function pushDirty() {
-  if (!keys || !sess() || !dirty.size) return;
+  if (!keys || !canSync() || !dirty.size) return;
   const ids = [...dirty]; dirty.clear();
-  try { const rows = []; for (const id of ids) if (state.docs[id]) rows.push(await row(id, state.docs[id])); if (rows.length) await upsert(rows); }
-  catch (e) { ids.forEach(i => dirty.add(i)); status("Saved on this device. Sync failed: " + e.message); }
+  try {
+    await accessToken();
+    const rows = []; for (const id of ids) if (state.docs[id]) rows.push(await row(id, state.docs[id]));
+    if (rows.length) await upsert(rows);
+  } catch (e) { ids.forEach(i => dirty.add(i)); status("Saved on this device. Sync failed: " + (e.relogin ? "the passphrase was changed on another device" : e.message)); }
 }
 
 let syncing = false;
-async function syncAll() {
-  if (!syncOn() || !sess() || !keys || syncing) return;
+async function syncAll(depth = 0) {
+  if (!keys || !canSync() || syncing) return;
   syncing = true;
+  let again = false;
   try {
     const rows = await api("/rest/v1/tracker_docs?select=doc_id,data", {}) || [];
-    const meta = rows.find(r => r.doc_id === "vault");
-    if (meta && (!meta.data || !kdfOk(meta.data.kdf) || !boxOk(meta.data.check))) throw new Error("synced data is damaged");
-    if (meta && meta.data.kdf.salt !== vault.kdf.salt) {
-      syncing = false;
-      if (await adoptRemote(meta.data)) return syncAll();
-      return;
+    let meta = rows.find(r => r.doc_id === "vault");
+    if (meta && !(meta.data && boxOk(meta.data.check) && await checkOk(keys, meta.data.check))) {
+      // the account's data is locked with another passphrase. If our sign-in secret still works,
+      // that data is left over from an interrupted change and gets replaced; if not, ask for the new one.
+      try { setSession(await login(vault.email, state.auth)); }
+      catch (e) { throw badLogin(e) ? err("passphrase changed", "relogin") : e; }
+      meta = null;
     }
     const remoteT = {}, junk = [];
     for (const r of rows) {
@@ -212,32 +284,39 @@ async function syncAll() {
     }
     await saveState();
     const up = [];
-    const now = new Date().toISOString();
-    if (!meta) up.push({ user_id: sess().uid, doc_id: "vault", data: { kdf: vault.kdf, check: vault.check }, updated_at: now });
+    if (!meta) up.push({ user_id: sess().uid, doc_id: "vault", data: { v: 3, check: vault.check }, updated_at: new Date().toISOString() });
     for (const [id, v] of Object.entries(state.docs)) if (!(id in remoteT) || remoteT[id] < v.t) up.push(await row(id, v));
     if (up.length) await upsert(up);
-    // rows that cannot be opened with this passphrase are left over from an old passphrase: remove them
     const hex = junk.filter(x => /^[0-9a-f]{64}$/.test(x));
-    if (meta && hex.length) await api("/rest/v1/tracker_docs?doc_id=in.(" + hex.join(",") + ")", { method: "DELETE", headers: { Prefer: "return=minimal" } });
+    if (hex.length) await api("/rest/v1/tracker_docs?doc_id=in.(" + hex.join(",") + ")", { method: "DELETE", headers: { Prefer: "return=minimal" } });
     dirty.clear();
-  } catch (e) { status("Sync failed: " + e.message); }
-  finally { syncing = false; }
+  } catch (e) {
+    if (e.relogin && depth < 2) again = true;
+    else status(e.user ? e.message : "Sync failed: " + e.message);
+  } finally { syncing = false; }
+  if (again && await relogin()) return syncAll(depth + 1);
 }
-async function adoptRemote(meta) {
-  let note = "Your synced data uses a different passphrase. Enter that passphrase to join it. What is on this device will be merged in.";
-  for (;;) {
-    const pass = await askPass(note);
-    if (pass === null) { await signOut(false); status("Sync not joined. Signed out on this device."); renderPlans(); return false; }
-    const k2 = await deriveKeys(pass, meta.kdf.salt, meta.kdf.iter);
-    if (await checkOk(k2, meta.check)) {
-      await saveChain;
-      keys = k2; vault = { v: 2, kdf: meta.kdf, check: meta.check, blob: null };
-      await saveState();
-      status("Joined your synced data. From now on use that passphrase on this device too.");
-      return true;
+let reloginOpen = false;
+async function relogin() {
+  if (reloginOpen || !state) return false;
+  reloginOpen = true;
+  try {
+    let note = "Your passphrase was changed on another device. Enter the new passphrase to keep syncing.";
+    for (;;) {
+      const p = await askPass(note);
+      if (p === null || !state) { status("Sync is paused until you enter the new passphrase."); return false; }
+      const k = await deriveAll(vault.email, p);
+      try {
+        const j = await login(vault.email, k.auth);
+        await rekey(k); setSession(j);
+        status("Passphrase updated on this device.");
+        return true;
+      } catch (e) {
+        if (badLogin(e)) { note = "That is not the current passphrase. Try again, or cancel."; continue; }
+        status("Sync failed: " + e.message); return false;
+      }
     }
-    note = "That passphrase did not open your synced data. Try again, or cancel.";
-  }
+  } finally { reloginOpen = false; }
 }
 
 // ---------- in-app passphrase prompt ----------
@@ -406,9 +485,9 @@ function renderPlans() {
   if (!state) return;
   $("planList").innerHTML = plans.map(p => `<div class="pl"><div><div class="w">${esc(p.title)}</div><div class="t">${p.weeks.length} weeks from ${fmt(parseDay(p.start))}/${parseDay(p.start).getFullYear()}</div></div><button type="button" class="btn danger" data-del="${esc(p.id)}">Remove</button></div>`).join("") || '<p class="hint">No plans yet.</p>';
   const s = $("sync");
-  if (!syncOn()) s.innerHTML = '<p class="hint">Sync is off. Everything stays on this device. To sync phone and laptop, add your Supabase keys to config.js (see README).</p>';
-  else if (sess()) s.innerHTML = `<p class="hint">Signed in as <b>${esc(sess().email)}</b>. Your data is encrypted before it is sent, so the server only stores scrambled text.</p><div class="row"><button type="button" class="btn" id="syncNow">Sync now</button><button type="button" class="btn" id="signOut">Sign out</button><button type="button" class="btn danger" id="signOutAll">Sign out on all devices</button></div>`;
-  else s.innerHTML = '<p class="hint">Sign in with your email to sync. You get a one-time link. Open it in this same browser on this device.</p><input type="email" id="email" placeholder="you@example.com" autocomplete="email"><div class="row"><button type="button" class="btn primary" id="signIn">Email me a sign-in link</button></div>';
+  if (!syncOn()) s.innerHTML = '<p class="hint">Sync is off. Everything stays on this device. To use the same plans on your phone and laptop, add your Supabase keys to config.js (see README).</p>';
+  else if (state.pending && !sess()) s.innerHTML = `<p class="hint">Account created for <b>${esc(vault.email)}</b>. Open the confirmation link we emailed you, then tap Sync now.</p><div class="row"><button type="button" class="btn primary" id="syncNow">Sync now</button></div>`;
+  else s.innerHTML = `<p class="hint">Account: <b>${esc(vault.email)}</b>. Sign in with the same email and passphrase on your phone or laptop and your plans and ticks follow you. Everything is encrypted with your passphrase before it leaves this device.</p><div class="row"><button type="button" class="btn" id="syncNow">Sync now</button></div>`;
 }
 
 function tabsVisible() {
@@ -477,7 +556,7 @@ $("copyPrompt").addEventListener("click", async () => {
 // backup (encrypted)
 $("exportBtn").addEventListener("click", async () => {
   const blob = await seal(keys, { docs: state.docs }, "blob");
-  const file = new Blob([JSON.stringify({ app: "plan-tracker", v: 2, kdf: vault.kdf, check: vault.check, blob })], { type: "application/json" });
+  const file = new Blob([JSON.stringify({ app: "plan-tracker", v: 3, email: vault.email, iter: vault.iter, check: vault.check, blob })], { type: "application/json" });
   const a = document.createElement("a"); a.href = URL.createObjectURL(file); a.download = "plan-tracker-backup-" + keyOf(today) + ".json"; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   msg("backupMsg", "Backup downloaded. It is encrypted with your current passphrase.", "ok");
@@ -485,34 +564,30 @@ $("exportBtn").addEventListener("click", async () => {
 $("importFile").addEventListener("change", async e => {
   const f = e.target.files[0]; e.target.value = ""; if (!f) return;
   try {
-    if (f.size > 20 * 1024 * 1024) throw new Error("too large");
+    if (f.size > 20 * 1024 * 1024) throw 0;
     const b = JSON.parse(await f.text());
-    if (b.app !== "plan-tracker" || b.v !== 2 || !kdfOk(b.kdf) || !boxOk(b.check) || !boxOk(b.blob)) throw new Error("not a backup");
+    if (b.app !== "plan-tracker" || b.v !== 3 || !emailOk(String(b.email)) || !iterOk(b.iter) || !boxOk(b.check) || !boxOk(b.blob)) throw 0;
     let k = keys;
-    if (b.kdf.salt !== vault.kdf.salt || !(await checkOk(k, b.check))) {
-      const pass = await askPass("This backup was made with a different passphrase. Enter that passphrase.");
+    if (!(await checkOk(k, b.check))) {
+      const pass = await askPass(`This backup was made with a different passphrase (account ${b.email}). Enter that passphrase.`);
       if (pass === null) return;
-      k = await deriveKeys(pass, b.kdf.salt, b.kdf.iter);
+      k = await deriveAll(b.email, pass, b.iter);
       if (!(await checkOk(k, b.check))) { msg("backupMsg", "That passphrase does not open this backup.", "err"); return; }
     }
     const data = await unseal(k, b.blob, "blob");
     let n = 0;
     for (const [id, v] of Object.entries(data.docs || {})) if (v && typeof v.t === "number" && (!state.docs[id] || state.docs[id].t < v.t)) { state.docs[id] = v; queuePush(id); n++; }
-    await saveState(); refreshPlans(); resetDay(); renderAll();
+    await saveState(); refreshPlans(); renderAll();
     msg("backupMsg", "Restored " + n + " item(s). Newer data on this device was kept.", "ok");
   } catch { msg("backupMsg", "That file is not a Plan Tracker backup, or it is damaged.", "err"); }
 });
 
-// sync buttons
+// sync button
 $("sync").addEventListener("click", async e => {
-  const id = e.target.id;
-  if (id === "signIn") {
-    const email = $("email").value.trim(); if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { status("Enter a valid email."); return; }
-    try { await sendLink(email); status("Check your email and open the link in this browser on this device."); }
-    catch (err) { status("Could not send the link: " + err.message); }
-  }
-  if (id === "signOut" || id === "signOutAll") { await signOut(id === "signOutAll"); renderPlans(); status(id === "signOutAll" ? "Signed out on all devices." : "Signed out. Everything stays on this device."); }
-  if (id === "syncNow") { status("Syncing…"); await syncAll(); refreshPlans(); renderAll(); if (!$("status").textContent.startsWith("Sync failed")) status("Synced."); }
+  if (e.target.id !== "syncNow") return;
+  status("Syncing…");
+  await syncAll(); refreshPlans(); renderAll();
+  if ($("status").textContent === "Syncing…") status("Synced.");
 });
 
 // security tab
@@ -523,29 +598,38 @@ $("cpForm").addEventListener("submit", async e => {
   if (nw !== nw2) { msg("cpMsg", "The new passphrases do not match.", "err"); return; }
   msg("cpMsg", "Working…");
   try {
-    const k = await deriveKeys(old, vault.kdf.salt, vault.kdf.iter);
+    const k = await deriveAll(vault.email, old, vault.iter);
     if (!(await checkOk(k, vault.check))) { msg("cpMsg", "The current passphrase is wrong.", "err"); return; }
-    await saveChain;
-    const kdf = { salt: b64(rand(16)), iter: ITER }, k2 = await deriveKeys(nw, kdf.salt, kdf.iter);
-    const check = await seal(k2, CHECK, "check");
-    const synced = syncOn() && sess();
-    if (synced) await api("/rest/v1/tracker_docs?user_id=eq." + encodeURIComponent(sess().uid), { method: "DELETE", headers: { Prefer: "return=minimal" } });
-    keys = k2; vault = { v: 2, kdf, check, blob: null };
-    await saveState();
-    if (synced) await syncAll();
+    const k2 = await deriveAll(vault.email, nw);
+    const synced = canSync() && !state.pending;
+    if (synced) await api("/auth/v1/user", { method: "PUT", body: { password: k2.auth } });
+    await rekey(k2);
+    if (synced) {
+      try { await api("/rest/v1/tracker_docs?user_id=eq." + encodeURIComponent(sess().uid), { method: "DELETE", headers: { Prefer: "return=minimal" } }); } catch {}
+      try { await api("/auth/v1/logout?scope=others", { method: "POST" }); } catch {}
+      await syncAll();
+    }
     ["cpOld", "cpNew", "cpNew2"].forEach(i => $(i).value = "");
     msg("cpMsg", "Passphrase changed." + (synced ? " Your other devices will ask for the new one at their next sync." : ""), "ok");
-  } catch (err) { msg("cpMsg", "Could not change it: " + err.message, "err"); }
+  } catch (err2) { msg("cpMsg", "Could not change it: " + err2.message, "err"); }
 });
-let wipeArm = 0;
-function wipe(btn, out) {
-  if (Date.now() - wipeArm > 5000) { wipeArm = Date.now(); btn.textContent = "Tap again to wipe everything on this device"; return; }
-  ls.del(VKEY); ls.del("tracker.docs.v1"); ls.del("tracker.plan");
+
+let rmArm = 0;
+async function removeDevice(btn) {
+  const unsynced = !!state && !canSync();
+  if (Date.now() - rmArm > 5000) {
+    rmArm = Date.now();
+    btn.textContent = unsynced ? "Not synced: tap again to delete the only copy" : "Tap again to remove from this device";
+    return;
+  }
+  btn.disabled = true;
+  if (state && canSync()) { try { await pushDirty(); await syncAll(); await api("/auth/v1/logout?scope=local", { method: "POST" }); } catch {} }
+  [VKEY, OLDKEY, "tracker.docs.v1", "tracker.plan"].forEach(k => ls.del(k));
   keys = null; state = null; vault = null;
   location.replace(location.pathname);
 }
-$("wipeBtn").addEventListener("click", e => wipe(e.target));
-$("lockWipe").addEventListener("click", e => wipe(e.target));
+$("wipeBtn").addEventListener("click", e => removeDevice(e.target));
+$("lockWipe").addEventListener("click", e => removeDevice(e.target));
 
 // ---------- prompt for Claude ----------
 const PROMPT = `Make my timetable as a Plan Tracker JSON file. Reply with only the JSON in one code block.
@@ -576,25 +660,34 @@ Rules: "days" keys can be mon, tue, wed, thu, fri, sat, sun, weekday (Mon–Fri)
 My timetable: `;
 
 // ---------- lock screen and auto-lock ----------
-let pendingCode = null, fails = 0, waitUntil = 0;
+let fails = 0, waitUntil = 0, mode = "signin";
 const IDLE_MS = 10 * 60e3, AWAY_MS = 2 * 60e3;
 let lastAct = Date.now(), hiddenAt = 0;
 
 function showLock(text) {
   vault = readVault();
-  const creating = !vault;
-  $("lockMsg").textContent = text || (creating
-    ? `Choose a passphrase of at least ${MIN_PASS} characters. It encrypts everything on this device. Nobody, including you, can recover it if you forget it.`
-    : "Enter your passphrase to unlock.");
-  $("passL").textContent = creating ? "New passphrase" : "Passphrase";
-  $("pass").autocomplete = creating ? "new-password" : "current-password";
-  $("pass2Wrap").hidden = !creating;
-  $("lockGo").textContent = creating ? "Create and open" : "Unlock";
-  $("wipeWrap").hidden = creating;
+  const has = !!vault, create = !has && (mode === "create" || !syncOn());
+  $("who").hidden = !has; $("who").textContent = has ? vault.email : "";
+  $("emailWrap").hidden = has;
+  $("userHidden").disabled = !has; $("userHidden").value = has ? vault.email : "";
+  $("lockMsg").textContent = text || (has ? "Enter your passphrase to unlock."
+    : !syncOn() ? `Choose a passphrase of at least ${MIN_PASS} characters. It encrypts everything on this device. Nobody can recover it if you forget it.`
+    : create ? `Create your account. Use the same email and passphrase on your phone and laptop. The passphrase needs at least ${MIN_PASS} characters and nobody, including you, can recover it if you forget it.`
+    : "Sign in with your email and passphrase. Your plans and progress come with you to every device.");
+  $("passL").textContent = create ? "New passphrase" : "Passphrase";
+  $("pass").autocomplete = create ? "new-password" : "current-password";
+  $("pass2Wrap").hidden = !create;
+  $("lockGo").textContent = has ? "Unlock" : !syncOn() ? "Create and open" : create ? "Create account" : "Sign in";
+  $("modeWrap").hidden = has || !syncOn();
+  $("modeBtn").textContent = create ? "I already have an account" : "New here? Create an account";
+  $("wipeWrap").hidden = !has;
+  $("lockWipe").textContent = "Remove from this device"; $("lockWipe").disabled = false;
   $("pass").value = ""; $("pass2").value = ""; msg("lockErr", "");
   $("lockForm").hidden = false; $("lock").hidden = false; $("app").hidden = true;
-  $("pass").focus();
+  (has || $("email").value ? $("pass") : $("email")).focus();
 }
+$("modeBtn").addEventListener("click", () => { mode = mode === "create" ? "signin" : "create"; showLock(); });
+
 function lock(text) {
   clearTimeout(pushT); dirty.clear(); closeAsk(null);
   keys = null; state = null; plan = null; plans = [];
@@ -606,28 +699,49 @@ function lock(text) {
 }
 $("lockNow").addEventListener("click", () => lock("Locked."));
 
+async function openApp(note) {
+  lastAct = Date.now();
+  $("lock").hidden = true; $("lockForm").hidden = true; $("app").hidden = false;
+  refreshPlans(); resetDay(); renderAll(); showTab(plan ? "today" : "plans");
+  if (note) status(note);
+  if (canSync() && !state.pending) { await syncAll(); refreshPlans(); renderAll(); }
+}
+
 $("lockForm").addEventListener("submit", async e => {
   e.preventDefault();
   const p = $("pass").value;
   if (Date.now() < waitUntil) { msg("lockErr", "Wait a few seconds and try again.", "err"); return; }
-  $("lockGo").disabled = true; msg("lockErr", "Opening…");
+  const slow = () => { fails++; waitUntil = Date.now() + Math.min(30000, 1000 * 2 ** Math.min(fails, 5)); };
+  $("lockGo").disabled = true;
   try {
-    if (!vault) {
-      if (p.length < MIN_PASS) { msg("lockErr", `Use at least ${MIN_PASS} characters. A few unrelated words work well.`, "err"); return; }
-      if (p !== $("pass2").value) { msg("lockErr", "The two passphrases do not match.", "err"); return; }
-      await createVault(p);
-    } else if (!(await unlock(p))) {
-      fails++; waitUntil = Date.now() + Math.min(30000, 1000 * 2 ** Math.min(fails, 5));
-      msg("lockErr", "Wrong passphrase.", "err"); return;
+    let note = "";
+    if (vault) {
+      msg("lockErr", "Opening…");
+      if (!(await unlock(p))) { slow(); msg("lockErr", "Wrong passphrase.", "err"); return; }
+    } else {
+      const email = normEmail($("email").value);
+      if (!emailOk(email)) { msg("lockErr", "Enter a valid email address.", "err"); return; }
+      if (mode === "create" || !syncOn()) {
+        if (p.length < MIN_PASS) { msg("lockErr", `Use at least ${MIN_PASS} characters. A few unrelated words work well.`, "err"); return; }
+        if (p !== $("pass2").value) { msg("lockErr", "The two passphrases do not match.", "err"); return; }
+        msg("lockErr", "Creating your account…");
+        await createAccount(email, p);
+        if (state.pending) note = "Account created. Open the confirmation link we emailed you, then tap Plans → Sync now.";
+      } else {
+        msg("lockErr", "Signing in…");
+        await signIn(email, p);
+      }
+      const n = await migrateOld(p);
+      if (n > 0) note = (note ? note + " " : "") + `Brought across ${n} item(s) saved earlier on this device.`;
+      await saveState();
     }
     fails = 0; $("pass").value = ""; $("pass2").value = "";
-    lastAct = Date.now();
-    $("lock").hidden = true; $("lockForm").hidden = true; $("app").hidden = false;
-    refreshPlans(); resetDay(); renderAll(); showTab(plan ? "today" : "plans");
-    if (pendingCode && syncOn()) { const c = pendingCode; pendingCode = null; await finishSignIn(c); }
-    else if (sess()) { await syncAll(); refreshPlans(); renderAll(); }
-  } catch { msg("lockErr", "Could not open the saved data on this device.", "err"); }
-  finally { $("lockGo").disabled = false; }
+    await openApp(note);
+  } catch (e2) {
+    if (e2.badlogin) slow();
+    if (!vault || !readVault()) { keys = null; state = null; vault = null; }
+    msg("lockErr", e2.user || e2.badlogin ? e2.message : "Could not open: " + e2.message, "err");
+  } finally { $("lockGo").disabled = false; }
 });
 
 ["pointerdown", "keydown", "touchstart", "wheel"].forEach(ev => addEventListener(ev, () => { lastAct = Date.now(); }, { passive: true, capture: true }));
@@ -637,16 +751,17 @@ document.addEventListener("visibilitychange", async () => {
   document.body.classList.remove("veil");
   if (keys && hiddenAt && Date.now() - hiddenAt > AWAY_MS) { hiddenAt = 0; lock("Locked while you were away."); return; }
   hiddenAt = 0;
-  if (keys) { lastAct = Date.now(); resetDay(); if (sess()) await syncAll(); refreshPlans(); renderAll(); }
+  if (keys) { lastAct = Date.now(); resetDay(); if (canSync()) await syncAll(); refreshPlans(); renderAll(); }
 });
 addEventListener("pageshow", e => { if (e.persisted && keys) lock("Locked."); });
 
 // ---------- start ----------
 (() => {
   const q = new URLSearchParams(location.search), h = new URLSearchParams(location.hash.slice(1));
-  const code = q.get("code"), err = q.get("error_description") || h.get("error_description");
-  if (code || err || location.hash) history.replaceState(null, "", location.pathname);
-  if (code && /^[A-Za-z0-9._~-]{8,512}$/.test(code)) pendingCode = code;
-  showLock(err ? "Sign-in did not work: " + err.slice(0, 200) + ". Unlock, then ask for a new link." : (pendingCode ? "Unlock to finish signing in." : ""));
+  const errText = q.get("error_description") || h.get("error_description");
+  const confirmed = h.get("type") === "signup" || q.has("code");
+  if (location.search || location.hash) history.replaceState(null, "", location.pathname);
+  showLock(errText ? "That link did not work: " + errText.slice(0, 200) + "."
+    : confirmed ? (readVault() ? "Email confirmed. Unlock to start syncing." : "Email confirmed. Sign in with your email and passphrase.") : "");
 })();
 })();
