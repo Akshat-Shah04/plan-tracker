@@ -9,6 +9,7 @@ It's a static site: plain HTML, CSS and JavaScript. There's no build step, no se
 | File | What it does |
 | --- | --- |
 | `index.html`, `style.css`, `app.js` | The app |
+| `reveal.js` | "Show passphrase" checkboxes |
 | `config.js` | Optional Supabase address and public key for sync |
 | `supabase.sql` | Table and security rules for sync |
 | `vercel.json` | Security headers for the Vercel deployment |

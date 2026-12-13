@@ -57,7 +57,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 .btn.on{background:var(--ok);border-color:var(--ok);color:#fff}
 .btn.danger{color:var(--acc)}
 .file input{position:absolute;width:1px;height:1px;opacity:0}
-textarea,input[type=email],input[type=password],.grid4 input{font-size:16px;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px;width:100%}
+textarea,input[type=email],input[type=password],input[data-pw],.grid4 input{font-size:16px;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px;width:100%}
 textarea{min-height:120px;margin-top:10px;font-family:ui-monospace,Menlo,monospace;font-size:14px}
 .detail textarea{min-height:70px;font-family:inherit;font-size:16px}
 
@@ -88,3 +88,5 @@ nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--bg);bor
 .ask p{margin:0 0 8px}
 .cp{max-width:420px}
 body.veil #app,body.veil .lock{visibility:hidden}
+.lockbox label.show,.cp label.show,label.show{display:flex;gap:8px;align-items:center;margin-top:10px;font-size:14px;color:var(--mut);cursor:pointer}
+label.show input{width:20px;height:20px;margin:0;accent-color:var(--acc)}
