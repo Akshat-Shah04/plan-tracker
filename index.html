@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src https://*.supabase.co; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Plan Tracker</title>
+<meta name="description" content="Track any study timetable: today's blocks, weekly plan, test scores and milestones.">
+<meta name="theme-color" content="#c8102e">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<section id="lock" class="lock">
+  <div class="lockbox">
+    <h1>Plan Tracker</h1>
+    <p id="lockMsg" class="hint">Loading…</p>
+    <form id="lockForm" autocomplete="on" hidden>
+      <input type="text" name="username" value="plan-tracker" autocomplete="username" hidden>
+      <label for="pass" id="passL">Passphrase</label>
+      <input type="password" id="pass" autocomplete="current-password" required>
+      <div id="pass2Wrap" hidden>
+        <label for="pass2">Type it again</label>
+        <input type="password" id="pass2" autocomplete="new-password">
+      </div>
+      <div class="row"><button class="btn primary" id="lockGo" type="submit">Unlock</button></div>
+      <p class="msg" id="lockErr" role="alert"></p>
+    </form>
+    <div id="wipeWrap" hidden>
+      <p class="hint">Forgot the passphrase? Nobody can recover it. You can wipe this device and start again. Synced data stays encrypted on the server.</p>
+      <button class="btn danger" id="lockWipe" type="button">Wipe this device</button>
+    </div>
+  </div>
+</section>
+
+<div id="app" hidden>
+<header>
+  <div class="top">
+    <div class="wk" id="wkline"></div>
+    <select id="planSel" aria-label="Choose plan" hidden></select>
+    <button class="lockbtn" id="lockNow" type="button">Lock</button>
+  </div>
+  <h1 id="title">Today</h1>
+  <div class="stats">
+    <div class="stat"><b id="sToday">0</b><span>min today</span></div>
+    <div class="stat"><b id="sWeek">0.0</b><span id="sWeekL">h this week</span></div>
+    <div class="stat"><b id="sStreak">0</b><span>day streak</span></div>
+  </div>
+  <div class="bar"><i id="wkbar"></i></div>
+</header>
+<div id="status" role="status"></div>
+
+<main>
+  <div id="ask" class="ask" hidden>
+    <p id="askMsg"></p>
+    <form id="askForm">
+      <input type="password" id="askInput" autocomplete="off" aria-label="Passphrase">
+      <div class="row"><button class="btn primary" type="submit">OK</button><button class="btn" type="button" id="askCancel">Cancel</button></div>
+    </form>
+  </div>
+
+  <section id="v-today">
+    <div class="daypick" id="days"></div>
+    <div id="blocks"></div>
+    <div class="note" id="wknote" hidden></div>
+  </section>
+  <section id="v-plan" hidden><div id="plan"></div></section>
+  <section id="v-tests" hidden><p class="note" id="testsNote" hidden></p><div id="tests"></div></section>
+  <section id="v-goals" hidden><div id="goals"></div></section>
+  <section id="v-plans" hidden>
+    <h2>Your plans</h2>
+    <div id="planList"></div>
+
+    <h2>Add a plan</h2>
+    <p class="hint">Ask Claude for a timetable in Plan Tracker format (the button copies the instructions), then paste the JSON here or pick the .json file.</p>
+    <div class="row"><button class="btn" id="copyPrompt" type="button">Copy prompt for Claude</button><label class="btn file">Choose .json file<input type="file" id="planFile" accept=".json,application/json"></label></div>
+    <textarea id="planJson" placeholder='{"id": "my-plan", "title": "…", "start": "2027-01-04", "days": {…}, "weeks": […]}'></textarea>
+    <div class="row"><button class="btn primary" id="addPlan" type="button">Add plan</button></div>
+    <p class="msg" id="planMsg"></p>
+
+    <h2>Sync</h2>
+    <div id="sync"></div>
+
+    <h2>Backup</h2>
+    <p class="hint">Downloads everything as one encrypted file. You need your passphrase to restore it.</p>
+    <div class="row"><button class="btn" id="exportBtn" type="button">Download backup</button><label class="btn file">Restore backup<input type="file" id="importFile" accept=".json,application/json"></label></div>
+    <p class="msg" id="backupMsg"></p>
+
+    <h2>Security</h2>
+    <p class="hint">Everything is encrypted on this device with your passphrase. The app locks itself after 10 minutes without use, or 2 minutes after you switch away.</p>
+    <form id="cpForm" class="cp">
+      <input type="text" name="username" value="plan-tracker" autocomplete="username" hidden>
+      <label for="cpOld">Current passphrase</label><input type="password" id="cpOld" autocomplete="current-password">
+      <label for="cpNew">New passphrase</label><input type="password" id="cpNew" autocomplete="new-password">
+      <label for="cpNew2">New passphrase again</label><input type="password" id="cpNew2" autocomplete="new-password">
+      <div class="row"><button class="btn" type="submit">Change passphrase</button></div>
+    </form>
+    <p class="msg" id="cpMsg"></p>
+    <div class="row"><button class="btn danger" id="wipeBtn" type="button">Wipe this device</button></div>
+    <p class="msg" id="wipeMsg"></p>
+  </section>
+</main>
+
+<nav id="tabs">
+  <button class="tab" data-v="today" aria-current="page" type="button">Today</button>
+  <button class="tab" data-v="plan" type="button">Plan</button>
+  <button class="tab" data-v="tests" type="button">Tests</button>
+  <button class="tab" data-v="goals" type="button">Milestones</button>
+  <button class="tab" data-v="plans" type="button">Plans</button>
+</nav>
+</div>
+
+<script src="config.js"></script>
+<script src="app.js" defer></script>
+</body>
+</html>
